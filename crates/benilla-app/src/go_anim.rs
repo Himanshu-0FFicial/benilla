@@ -709,17 +709,9 @@ fn drive_go_collision(
 /// ghost's collision differs; the flag is the mover's, so a possessed creature never sets it.
 fn publish_ghost_door_exclusions(
     mut exclusions: ResMut<benilla_world::collision::MoverTraceExclusions>,
-    mover: Query<&ObjectStore, With<crate::net::Embodied>>,
     doors: Query<(Entity, &ObjectStore, &crate::net::NetEntity), With<Collider>>,
 ) {
-    let ghost = mover.single().is_ok_and(|s| s.0.player_is_ghost());
-    if !ghost {
-        // Clear only when non-empty, so a living player's frames never trip change detection.
-        if !exclusions.0.is_empty() {
-            exclusions.0.clear();
-        }
-        return;
-    }
+    // The reference checks each mover's own ghost bit at `0x5f85f0`, including remote movers.
     exclusions.0.clear();
     exclusions.0.extend(
         doors
@@ -817,6 +809,43 @@ pub(crate) fn plugin(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A remote ghost needs the door list even while the local observer is alive.
+    #[test]
+    fn living_observer_publishes_doors_for_remote_ghosts() {
+        use benilla_protocol::{EntityKind, ObjectFields};
+
+        let mut app = App::new();
+        app.init_resource::<benilla_world::collision::MoverTraceExclusions>();
+        app.add_systems(Update, publish_ghost_door_exclusions);
+        app.world_mut()
+            .spawn((crate::net::Embodied, ObjectStore::default()));
+        let object = |kind, type_id| {
+            (
+                Collider::cuboid(1.0, 1.0, 1.0),
+                ObjectStore(ObjectFields::from_pairs(&[(21, type_id)])),
+                crate::net::NetEntity {
+                    kind,
+                    display_id: None,
+                    scale: 1.0,
+                },
+            )
+        };
+        let door = app.world_mut().spawn(object(EntityKind::GameObject, 0)).id();
+        app.world_mut().spawn(object(EntityKind::GameObject, 1));
+        app.world_mut().spawn(object(EntityKind::Unit, 0));
+
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<benilla_world::collision::MoverTraceExclusions>()
+                .0
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![door],
+        );
+    }
 
     /// An absent `GAMEOBJECT_TYPE_ID` reads `0`, DOOR, on every unit, so the kind must be checked.
     #[test]
