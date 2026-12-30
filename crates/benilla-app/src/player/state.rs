@@ -116,8 +116,8 @@ pub(crate) struct MoveModes {
     /// Water walking (`SMSG_MOVE_WATER_WALK`): the liquid surface is ground. It does not stop the
     /// swim latch (`0x6030c0` tests only LEVITATING); swimming turns it off instead (`0x631617`).
     pub(crate) water_walking: bool,
-    /// Feather fall (`SMSG_MOVE_FEATHER_FALL`): the terminal velocity drops to
-    /// [`FEATHER_TERMINAL_VELOCITY`], and nothing else changes.
+    /// Feather fall (`SMSG_MOVE_FEATHER_FALL`): terminal velocity drops to
+    /// [`FEATHER_TERMINAL_VELOCITY`] and `0x633243` skips the FALLINGFAR latch.
     pub(crate) feather_fall: bool,
     /// Hover (`SMSG_MOVE_SET_HOVER`): ground contact sits [`HOVER_HEIGHT`] up and the jump is
     /// refused (the first test in `CMovement::Jump` `0x7c6230`); the grant itself jumps the body

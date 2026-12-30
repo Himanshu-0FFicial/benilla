@@ -44,8 +44,8 @@ impl Player {
     /// and clears the far latch. The height is `launch_y`, not the post-step `pos.y` a tick
     /// higher, which would read a flat jump's descent as a far fall.
     ///
-    /// FALLINGFAR (`0x633240`) splits on the launch speed: a jump latches [`FALL_FAR_DROP`] below
-    /// its launch, a step-off after [`FALL_FAR_TIME`] airborne; only a landing clears it.
+    /// FALLINGFAR (`0x633240`) skips both latch legs under SAFE_FALL; otherwise a jump latches
+    /// [`FALL_FAR_DROP`] below its launch, a step-off after [`FALL_FAR_TIME`] airborne.
     pub(super) fn advance_airborne_arc(
         &mut self,
         airborne: bool,
@@ -68,7 +68,8 @@ impl Player {
             self.arc_dirs_set = false;
             self.knock_arc = false;
         }
-        if airborne {
+        // `0x633243` returns from the latch when SAFE_FALL is set, without stopping the arc clock.
+        if airborne && !self.modes.feather_fall {
             let far = if self.jump_zspeed != 0.0 {
                 self.pos.y <= self.fall_start_y - FALL_FAR_DROP
             } else {
@@ -296,6 +297,30 @@ mod tests {
             p.fall_far,
             "past FALL_FAR_TIME the step-off latches by time"
         );
+    }
+
+    #[test]
+    fn feather_fall_suppresses_both_far_latch_legs_without_resetting_the_arc() {
+        let mut jump = take_off(100.0);
+        jump.modes.feather_fall = true;
+        jump.pos.y = 90.0;
+        jump.advance_airborne_arc(true, false, 0.6, 100.0);
+        assert!(!jump.fall_far, "the jump's height leg is suppressed");
+        assert_eq!(jump.airborne_since, Some(0.0));
+
+        let mut step_off = Player::default();
+        step_off.modes.feather_fall = true;
+        step_off.advance_airborne_arc(true, false, 0.0, 100.0);
+        step_off.advance_airborne_arc(true, false, FALL_FAR_TIME + 0.01, 100.0);
+        assert!(!step_off.fall_far, "the step-off's timer leg is suppressed");
+        assert_eq!(step_off.airborne_since, Some(0.0));
+
+        jump.modes.feather_fall = false;
+        jump.advance_airborne_arc(true, false, 0.61, 100.0);
+        assert!(jump.fall_far, "the height leg resumes after feather fall");
+        step_off.modes.feather_fall = false;
+        step_off.advance_airborne_arc(true, false, FALL_FAR_TIME + 0.02, 100.0);
+        assert!(step_off.fall_far, "the timer leg resumes on the same arc");
     }
 
     /// The mover's anchor holds a rooted body in mid-air, so `airborne` drops there; the reference
