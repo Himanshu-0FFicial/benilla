@@ -707,11 +707,11 @@ fn drive_go_collision(
 /// `PLAYER_FLAGS` ghost bit `0x10` (`0x631658`), and `CGGameObject_C`'s candidacy virtual
 /// (`0x5f85f0`, vtable `+0x50`) tests it at `0x5f85f6` to refuse type DOOR. Nothing else about a
 /// ghost's collision differs; the flag is the mover's, so a possessed creature never sets it.
+/// Any mover can be the ghost, a remote player too, so the list is kept whoever the local one is.
 fn publish_ghost_door_exclusions(
     mut exclusions: ResMut<benilla_world::collision::MoverTraceExclusions>,
     doors: Query<(Entity, &ObjectStore, &crate::net::NetEntity), With<Collider>>,
 ) {
-    // The reference checks each mover's own ghost bit at `0x5f85f0`, including remote movers.
     exclusions.0.clear();
     exclusions.0.extend(
         doors
@@ -831,7 +831,10 @@ mod tests {
                 },
             )
         };
-        let door = app.world_mut().spawn(object(EntityKind::GameObject, 0)).id();
+        let door = app
+            .world_mut()
+            .spawn(object(EntityKind::GameObject, 0))
+            .id();
         app.world_mut().spawn(object(EntityKind::GameObject, 1));
         app.world_mut().spawn(object(EntityKind::Unit, 0));
 
