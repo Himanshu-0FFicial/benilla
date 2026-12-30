@@ -1553,7 +1553,15 @@ mod under_floor {
     #[test]
     fn a_moving_mover_still_meets_the_world() {
         let (mut app, e) = half_arrived_world(move_flags::FORWARD);
+        app.world_mut().entity_mut(e).insert(crate::net::UnitSpeeds(
+            benilla_protocol::events::MoveSpeeds {
+                run: 2.0,
+                ..Default::default()
+            },
+        ));
         frames(&mut app, 240);
+        let x = app.world().get::<RemoteMotion>(e).unwrap().wow_pos[0];
+        assert!(x > 5.0, "the mover walked off the quad (x={x:.3})");
         assert_eq!(
             z_of(&app, e),
             WIRE_Y,
