@@ -1,7 +1,7 @@
 //! This frame's move-flag word, the reference's `CMovement+0x40`, rebuilt from state every frame
 //! so the animation selector, the outbound `MSG_MOVE_*` stream and the local gates (the sit
-//! refusal, the loot window's walk-away) read one answer. The wire word keeps the direction bits live in
-//! mid-air, as a 1.12.1 capture shows the reference's do; the pose word freezes them at takeoff.
+//! refusal, the loot window's walk-away) read one answer. While falling, the wire and pose keep
+//! the take-off directions until an air nudge re-seeds them or the landing applies the held keys.
 
 use crate::creature_anim::move_flags;
 
@@ -9,7 +9,7 @@ use super::{input, state, Player};
 
 /// The two flag words this frame, plus the two facts the wire lifecycle needs from the arc.
 pub(super) struct FrameFlags {
-    /// What goes on the wire (and into the local gates): direction bits stay live mid-air.
+    /// What goes on the wire (and into the local gates): direction bits stay latched mid-air.
     pub wire: u32,
     /// What the animation sees: direction bits frozen at take-off.
     pub pose: u32,
@@ -113,14 +113,13 @@ pub(super) fn this_frame(
         landed = arc.landed;
         if airborne {
             move_flags_now |= move_flags::FALLING;
-            // In mid-air the wire's direction bits track the keys, as the reference's do (in a
-            // 1.12.1 capture a strafe pressed mid-air lands as `(Forward, StrafeLeft)`); only the
-            // velocity basis freezes (`0x7c5a20` skips it while FALLING), and observers pick the
-            // landing anim off the touchdown flags (`0x602c60`). The pose keeps the takeoff
-            // directions, re-seeded by a new arc and by the standstill air nudge.
+            // `StopMove`/`StopStrafe` defer releases while falling (`0x7c6bd6`, `0x7c6d66`),
+            // and `StartMove` defers presses (`0x7c6b0b`): the send mask (`0x618909`)
+            // retains the take-off directions until `0x61ab20` applies them on landing.
             if arc.new_arc || air_nudged {
                 player.airborne_dirs = move_flags_now & move_flags::ANY_MOVE;
             }
+            move_flags_now = (move_flags_now & !move_flags::ANY_MOVE) | player.airborne_dirs;
             // FALLINGFAR rides the live flags: the Fall(40) pose, the landing-anim gate, the wire.
             if player.fall_far {
                 move_flags_now |= move_flags::FALLING_FAR;
@@ -154,8 +153,7 @@ pub(super) fn this_frame(
         move_flags_now |= move_flags::ON_TRANSPORT;
     }
 
-    // In the air the pose keeps the takeoff directions: the reference's anim layer plays the
-    // takeoff flags until FALLINGFAR latches (`0x602c40`) or the unit lands.
+    // The animation keeps the take-off directions until FALLINGFAR (`0x602c40`) or landing.
     let pose_flags = if airborne {
         (move_flags_now & !move_flags::ANY_MOVE) | player.airborne_dirs
     } else {
@@ -187,6 +185,45 @@ mod tests {
             turn_left: false,
             turn_right: false,
         }
+    }
+
+    #[test]
+    fn falling_wire_keeps_takeoff_directions_until_nudge_or_landing() {
+        let mut player = Player::default();
+        let mut axes = still();
+        axes.fwd = 1;
+        let frame = |player: &mut Player, axes: &MoveAxes, airborne, nudged, now| {
+            this_frame(
+                player, axes, None, airborne, false, false, nudged, true, true, now, 0.0,
+            )
+        };
+        let directions = |flags: FrameFlags| flags.wire & move_flags::ANY_MOVE;
+        assert_eq!(
+            directions(frame(&mut player, &axes, true, false, 1.0)),
+            move_flags::FORWARD
+        );
+
+        axes.fwd = 0;
+        axes.side = -1;
+        assert_eq!(
+            directions(frame(&mut player, &axes, true, false, 1.2)),
+            move_flags::FORWARD,
+            "a release and a strafe press are deferred throughout the fall"
+        );
+        assert_eq!(
+            directions(frame(&mut player, &axes, true, true, 1.3)),
+            move_flags::STRAFE_LEFT,
+            "an air nudge re-seeds the arc's directions"
+        );
+        axes.side = 0;
+        axes.fwd = -1;
+        assert_eq!(
+            directions(frame(&mut player, &axes, true, false, 1.4)),
+            move_flags::STRAFE_LEFT
+        );
+        let landed = frame(&mut player, &axes, false, false, 1.5);
+        assert!(landed.landed);
+        assert_eq!(directions(landed), move_flags::BACKWARD);
     }
 
     #[test]

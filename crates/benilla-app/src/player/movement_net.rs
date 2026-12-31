@@ -217,8 +217,8 @@ pub(super) fn stream_self_movement(
         };
     }
     // The arc is JUMP at a keyboard take-off and FALL_LAND at the end, with no trailing Stop, as a
-    // mid-air release only updated the flags. A jumpless fall opens with nothing: the broadcaster
-    // sends only on a locomotion-nibble change (`0x61a99d` test al,0xf), and vmangos would read
+    // mid-air release left the wire directions latched. A jumpless fall opens with nothing: the
+    // broadcaster sends only on a locomotion-nibble change (`0x61a99d` test al,0xf), and vmangos
     // the JUMPING bit as movement and stand a seated player up (`Unit.cpp:10398-10399`). A
     // server-driven take-off sends no JUMP: vmangos flags a JUMP faster than run speed as a cheat,
     // knockbacks included (`MovementAnticheat.cpp:650`).
@@ -399,7 +399,17 @@ pub(super) fn stream_commands(
     let wire_flags = ((prev & !(COMMAND_BITS | PITCH)) | bits | super::flags::pitch_bits(player))
         & OUTBOUND_FLAG_MASK;
     // A release on steep support falls, silently ([`super::mover::stop_released_axes`]).
-    let wire_flags = super::mover::stop_released_axes(player, prev, wire_flags, now);
+    let mut wire_flags = super::mover::stop_released_axes(player, prev, wire_flags, now);
+    if wire_flags & move_flags::FALLING != 0 {
+        // Falling commands defer direction changes (`0x7c6b0b`, `0x7c6bd6`); turn and pitch
+        // packets sent before the frame builder still carry the arc's old direction bits.
+        let directions = if prev & move_flags::FALLING != 0 {
+            prev & move_flags::ANY_MOVE
+        } else {
+            player.airborne_dirs
+        };
+        wire_flags = (wire_flags & !move_flags::ANY_MOVE) | directions;
+    }
     let facing = player.face_yaw.rem_euclid(std::f32::consts::TAU);
     let wire = Wire {
         flags: wire_flags,
@@ -1147,11 +1157,11 @@ mod tests {
             move_flags: move_flags::FORWARD | move_flags::FALLING, // last sent: the JUMP's flags
             ..Default::default()
         };
-        // Mid-air, W released.
+        // Mid-air, W released: the wire retains its take-off direction.
         stream_self_movement(
             &tx,
             &mut player,
-            move_flags::FALLING,
+            move_flags::FORWARD | move_flags::FALLING,
             0.0,
             ArcEdges {
                 jumped: false,
@@ -1169,8 +1179,8 @@ mod tests {
         assert!(rx.try_recv().is_err(), "a mid-air release sends nothing");
         assert_eq!(
             player.move_flags,
-            move_flags::FALLING,
-            "the flag state still updated silently"
+            move_flags::FORWARD | move_flags::FALLING,
+            "the flag state retains the take-off direction"
         );
         // The landing frame, no keys held.
         stream_self_movement(
@@ -1201,6 +1211,31 @@ mod tests {
             rx.try_recv().is_err(),
             "no trailing Stop after the FALL_LAND"
         );
+    }
+
+    #[test]
+    fn an_airborne_turn_packet_keeps_the_direction_before_the_frame_builder() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut player = Player {
+            move_flags: move_flags::FORWARD | move_flags::FALLING,
+            airborne_dirs: move_flags::FORWARD,
+            ..Default::default()
+        };
+        // W releases and strafe begins in the same input tick as a turn.
+        stream_commands(
+            &tx,
+            &mut player,
+            move_flags::STRAFE_LEFT | move_flags::TURN_LEFT,
+            0.2,
+        );
+        let ClientCommand::Move { kind, flags, .. } = rx.try_recv().expect("the turn packet")
+        else {
+            panic!("expected a Move command");
+        };
+        assert_eq!(kind, MoveKind::StartTurnLeft);
+        assert_eq!(flags & move_flags::ANY_MOVE, move_flags::FORWARD);
+        assert_eq!(player.move_flags & move_flags::ANY_MOVE, move_flags::FORWARD);
+        assert!(rx.try_recv().is_err(), "the deferred direction commands are silent");
     }
 
     /// A release on steep support starts a fall, and the stop that leaves the body falling returns
