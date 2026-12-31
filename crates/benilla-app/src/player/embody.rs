@@ -18,6 +18,10 @@ use bevy::prelude::*;
 use crate::creature_anim::MovementState;
 use crate::net::{ActiveMover, Embodied, GuidIndex, RemoteMotion, SelfGuid, SelfPlayer};
 
+/// The streamed arc saved before the new mover's remote replay is removed.
+#[derive(Resource, Default, Clone, Copy)]
+pub(super) struct IncomingFall(pub(super) Option<(Entity, f32, u32, [f32; 2])>);
+
 /// Keeps [`Embodied`] on the attached body (the possessed unit, else our own, else nobody) and
 /// [`ActiveMover`] on it while it is ours to move; runs before the controller.
 pub(super) fn maintain_embodiment(
@@ -27,6 +31,8 @@ pub(super) fn maintain_embodiment(
     self_body: Query<Entity, With<SelfPlayer>>,
     attached: Query<Entity, With<Embodied>>,
     steering: Query<Entity, With<ActiveMover>>,
+    remote: Query<&RemoteMotion>,
+    mut incoming_fall: ResMut<IncomingFall>,
     mut held: Local<Option<u64>>,
 ) {
     let (self_guid, index) = (&guids.0, &guids.1);
@@ -69,6 +75,19 @@ pub(super) fn maintain_embodiment(
     if attached.iter().next() == want {
         return;
     }
+    incoming_fall.0 = want.and_then(|e| {
+        let motion = remote.get(e).ok()?;
+        (motion.flags & crate::creature_anim::move_flags::FALLING != 0).then(|| {
+            let (launch, ms, xy) = motion.body.map_or(
+                (-motion.arc.zspeed, motion.arc.ms, motion.jump_xy_vel),
+                |body| {
+                    let st = body.body.st;
+                    (-st.fa0, st.f78.max(0) as u32, [st.f68 * st.f84, st.f6c * st.f84])
+                },
+            );
+            (e, launch, ms, xy)
+        })
+    });
     for e in &attached {
         commands.entity(e).remove::<Embodied>();
     }
@@ -89,6 +108,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Player>()
             .init_resource::<super::super::MoverLock>()
+            .init_resource::<IncomingFall>()
             .init_resource::<SelfGuid>()
             .init_resource::<GuidIndex>()
             .add_systems(Update, maintain_embodiment);
@@ -157,13 +177,29 @@ mod tests {
         );
 
         // It streams in.
-        let boar = app.world_mut().spawn(replaying()).id();
+        let boar = app
+            .world_mut()
+            .spawn(RemoteMotion {
+                flags: crate::creature_anim::move_flags::FALLING,
+                arc: crate::net::motion::FallArc {
+                    zspeed: -12.0,
+                    ms: 900,
+                },
+                jump_xy_vel: [3.0, 4.0],
+                ..replaying()
+            })
+            .id();
         app.world_mut()
             .resource_mut::<GuidIndex>()
             .0
             .insert(0xBB, boar);
         app.update();
         assert_eq!(mover(&mut app), Some(boar));
+        assert_eq!(
+            app.world().resource::<IncomingFall>().0,
+            Some((boar, 12.0, 900, [3.0, 4.0])),
+            "the falling unit's streamed arc survives removal of remote replay"
+        );
         assert!(
             app.world().entity(boar).contains::<MovementState>(),
             "a creature carries no controller-fed movement view of its own — without one it walks \

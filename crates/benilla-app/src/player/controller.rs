@@ -335,6 +335,7 @@ pub(super) fn control(
         ResMut<crate::net::MoverClaim>,
         // Who we drive and whether we may.
         ResMut<super::MoverLock>,
+        Res<super::embody::IncomingFall>,
     ),
     // The auto-move a root ack's tick stops, its release, and where its `AUTOFOLLOW_END` goes.
     mut auto_move: (
@@ -469,6 +470,8 @@ pub(super) fn control(
 
     // The server's movement edges and their acks. Speed changes come back unacked while we drive,
     // for the movement stream to ack with the live pose.
+    let body_entity = body.single().ok().map(|(e, ..)| e);
+    let incoming_fall = world_q.6 .0.filter(|(e, ..)| Some(*e) == body_entity);
     let server_moves = wire_in::apply_server_moves(
         &time,
         &mut commands,
@@ -493,6 +496,7 @@ pub(super) fn control(
                 state.map_or(0, |m| m.flags),
             )
         }),
+        incoming_fall,
         self_seat(&world_q.4),
     );
     let speed_acks = server_moves.speed_acks;

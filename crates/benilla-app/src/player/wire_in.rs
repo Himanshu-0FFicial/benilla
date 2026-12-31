@@ -124,7 +124,7 @@ pub(super) struct SelfSeat {
 }
 
 /// `self_pose` is the streamed self entity's translation, yaw and movement flags, the take-control
-/// target;
+/// target; `incoming_fall` is its last streamed arc, saved before remote replay is removed;
 /// `self_seat` its create's transport block.
 // `control`'s own transports query, passed through.
 #[allow(clippy::type_complexity)]
@@ -146,6 +146,7 @@ pub(super) fn apply_server_moves(
     self_guid: Option<u64>,
     transports: &super::TransportQuery,
     self_pose: Option<(Vec3, f32, u32)>,
+    incoming_fall: Option<(Entity, f32, u32, [f32; 2])>,
     self_seat: Option<SelfSeat>,
 ) -> ServerMoves {
     // A grant must be claimed: vmangos drops every `MSG_MOVE_*` for an unconfirmed mover
@@ -376,14 +377,38 @@ pub(super) fn apply_server_moves(
             player.pos = pos;
             if !first {
                 // `SetActiveMover` (`0x6006e0`) stops the outgoing mover (`0x619d50(0)`) and
-                // resets the incoming one with `0x619d50(1)`, which starts a fall from rest
-                // (`0x619da9` → `0x617b00` → `0x7c61c0`) unless the incoming mover's own flags
-                // hold swim, root or 0x800 (`0x7c61d6`), and skips it for any running spline
-                // (`0x619d98`-`0x619d9e`). One already falling refuses it and keeps its fall,
-                // which the reset above ended, so a fall from rest stands in for it.
+                // resets the incoming one with `0x619d50(1)`. Its fall from rest (`0x619da9` →
+                // `0x617b00` → `0x7c61c0`) refuses an already falling mover (`0x7c61d6`), whose
+                // streamed arc therefore carries on.
                 super::mover::stop_reference_fall(player);
                 let refused = move_flags::SWIMMING | move_flags::ROOT | move_flags::FIXED_Z;
-                if !player.server_riding && incoming & refused == 0 {
+                if incoming & move_flags::FALLING != 0 {
+                    if let Some((_, launch, fall_ms, xy)) = incoming_fall {
+                        let t = fall_ms as f32 / 1000.0;
+                        player.jump_zspeed = launch;
+                        player.vel_y = (launch - crate::player::GRAVITY * t).max(
+                            -if incoming & move_flags::SAFE_FALL != 0 {
+                                crate::player::FEATHER_TERMINAL_VELOCITY
+                            } else {
+                                crate::player::TERMINAL_VELOCITY
+                            },
+                        );
+                        player.horiz_vel = wow_to_bevy([xy[0], xy[1], 0.0]);
+                        player.airborne_since = Some(time.elapsed_secs() - t);
+                        player.fall_start_y =
+                            pos.y - (launch * t - 0.5 * crate::player::GRAVITY * t * t);
+                        player.fall_far = incoming & move_flags::FALLING_FAR != 0;
+                        player.airborne_dirs = incoming & move_flags::ANY_MOVE;
+                        super::mover::start_reference_fall(
+                            player,
+                            launch,
+                            fall_ms,
+                            player.fall_start_y,
+                        );
+                    } else if !player.server_riding {
+                        super::mover::arm_reference_fall(player);
+                    }
+                } else if !player.server_riding && incoming & refused == 0 {
                     super::mover::arm_reference_fall(player);
                 }
             }
@@ -1388,6 +1413,7 @@ mod seat_tests {
                         &transports,
                         // The create's world position, which the seat replaces.
                         Some((Vec3::new(-500.0, 0.0, 0.0), 0.0, 0)),
+                        None,
                         Some(seat),
                     );
                     super::super::ride::carry(&mut player, &mut cam, &transports, &index, None);
@@ -1460,9 +1486,11 @@ mod claim_tests {
             world.init_resource::<Messages<SelfMoveMessage>>();
             world.init_resource::<Messages<ClientControlMessage>>();
             world.init_resource::<SelfPose>();
+            world.init_resource::<super::super::embody::IncomingFall>();
             let system = world.register_system(
                 |time: Res<Time>,
                  pose: Res<SelfPose>,
+                 incoming_fall: Res<super::super::embody::IncomingFall>,
                  mut commands: Commands,
                  mut player: ResMut<Player>,
                  mut lock: ResMut<MoverLock>,
@@ -1501,6 +1529,7 @@ mod claim_tests {
                         Some(ME),
                         &transports,
                         pose.0,
+                        incoming_fall.0,
                         None,
                     );
                 },
@@ -1593,6 +1622,38 @@ mod claim_tests {
         rounds.world.resource_mut::<Player>().server_riding = true;
         rounds.world.resource_mut::<Player>().ride_grounded = true;
         assert!(!falls(&mut rounds, (ME, true)), "on a ride");
+    }
+
+    /// `0x7c61d6` refuses a second fall for a mover already falling, retaining its launch and
+    /// clock across `SetActiveMover` (`0x6006e0`).
+    #[test]
+    fn taking_control_of_a_falling_creature_keeps_its_arc() {
+        let mut rounds = Rounds::new();
+        rounds.world.resource_mut::<Player>().active = true;
+        let pos = Vec3::new(1.0, 20.0, 2.0);
+        rounds.world.insert_resource(SelfPose(Some((
+            pos,
+            0.0,
+            move_flags::FALLING | move_flags::FALLING_FAR,
+        ))));
+        rounds
+            .world
+            .insert_resource(super::super::embody::IncomingFall(Some((
+                Entity::PLACEHOLDER,
+                12.0,
+                900,
+                [3.0, 4.0],
+            ))));
+        rounds.claims(&[(CREATURE, true)]);
+        let p = rounds.world.resource::<Player>();
+        let t = 0.9;
+        let start = pos.y - (12.0 * t - 0.5 * crate::player::GRAVITY * t * t);
+        assert_eq!(p.ref_body.st.f78, 900);
+        assert_eq!(p.ref_body.st.fa0, -12.0);
+        assert!((p.ref_body.st.f7c - start).abs() < 1e-4);
+        assert_eq!(p.horiz_vel, wow_to_bevy([3.0, 4.0, 0.0]));
+        assert_eq!(p.airborne_since, Some(-t));
+        assert!(p.fall_far);
     }
 
     /// The hover's end starts a fall (`0x61a620` → `0x7c61c0` at `0x61a637`), as the water walk's

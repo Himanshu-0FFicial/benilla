@@ -400,6 +400,7 @@ impl Plugin for PlayerPlugin {
         app.init_resource::<camera::FollowConfig>();
         app.init_resource::<OwnControlLost>();
         app.init_resource::<MoverLock>();
+        app.init_resource::<embody::IncomingFall>();
         app.init_resource::<StandPending>();
         app.init_resource::<press::CallAutorun>();
         app.init_resource::<press::CallPitch>();
